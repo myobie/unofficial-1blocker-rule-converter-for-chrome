@@ -1,0 +1,6 @@
+# Generated extension (rebuild with: python3 build.py)
+extension/
+
+# OS / Python
+.DS_Store
+__pycache__/
