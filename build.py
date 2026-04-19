@@ -397,33 +397,44 @@ def generate_cosmetic_content_script(global_selectors, domain_selectors):
 
   const hostname = location.hostname.toLowerCase();
 
-  function matchesDomain(pattern) {
-    if (hostname === pattern) return true;
-    if (hostname.endsWith('.' + pattern)) return true;
-    return false;
-  }
+  // Check if blocking is disabled before injecting styles
+  chrome.storage.session.get(['disabledSites', 'globalPause'], (result) => {
+    const globalPause = result.globalPause || {};
+    if (globalPause.active) return;
 
-  const selectors = [];
-
-  // Global selectors (apply on all sites)
-  selectors.push(...GLOBAL_SELECTORS);
-
-  // Domain-specific selectors
-  for (const [domain, domainSelectors] of Object.entries(DOMAIN_SELECTORS)) {
-    if (matchesDomain(domain)) {
-      selectors.push(...domainSelectors);
+    const disabledSites = result.disabledSites || {};
+    for (const domain of Object.keys(disabledSites)) {
+      if (hostname === domain || hostname.endsWith('.' + domain)) return;
     }
-  }
 
-  if (selectors.length === 0) return;
+    function matchesDomain(pattern) {
+      if (hostname === pattern) return true;
+      if (hostname.endsWith('.' + pattern)) return true;
+      return false;
+    }
 
-  const CHUNK_SIZE = 500;
-  for (let i = 0; i < selectors.length; i += CHUNK_SIZE) {
-    const chunk = selectors.slice(i, i + CHUNK_SIZE);
-    const style = document.createElement('style');
-    style.textContent = chunk.join(',\\n') + ' { display: none !important; }';
-    (document.head || document.documentElement).appendChild(style);
-  }
+    const selectors = [];
+
+    // Global selectors (apply on all sites)
+    selectors.push(...GLOBAL_SELECTORS);
+
+    // Domain-specific selectors
+    for (const [domain, domainSelectors] of Object.entries(DOMAIN_SELECTORS)) {
+      if (matchesDomain(domain)) {
+        selectors.push(...domainSelectors);
+      }
+    }
+
+    if (selectors.length === 0) return;
+
+    const CHUNK_SIZE = 500;
+    for (let i = 0; i < selectors.length; i += CHUNK_SIZE) {
+      const chunk = selectors.slice(i, i + CHUNK_SIZE);
+      const style = document.createElement('style');
+      style.textContent = chunk.join(',\\n') + ' { display: none !important; }';
+      (document.head || document.documentElement).appendChild(style);
+    }
+  });
 })();
 """
 
@@ -441,6 +452,201 @@ def generate_cosmetic_content_script(global_selectors, domain_selectors):
     script = script.replace("GLOBAL_SELECTORS", global_js)
     script = script.replace("DOMAIN_SELECTORS", domain_js)
     return script
+
+
+def generate_background_script():
+    """Generate the service worker that manages pause/disable state."""
+    return r"""// 1Blocker Chrome - Service Worker
+// Manages per-site disable, global pause, and badge state.
+// All state is session-only and resets when Chrome restarts.
+
+const SESSION_RULE_ID_BASE = 100000;
+
+// --- Helpers ---
+
+function domainToRuleId(domain) {
+  let hash = 0;
+  for (const ch of domain) hash = ((hash << 5) - hash + ch.charCodeAt(0)) | 0;
+  return SESSION_RULE_ID_BASE + (Math.abs(hash) % 50000);
+}
+
+function domainMatches(hostname, pattern) {
+  return hostname === pattern || hostname.endsWith('.' + pattern);
+}
+
+// --- Install ---
+
+chrome.runtime.onInstalled.addListener(() => {
+  chrome.storage.session.setAccessLevel({
+    accessLevel: 'TRUSTED_AND_UNTRUSTED_CONTEXTS'
+  });
+});
+
+// --- Per-site disable/enable ---
+
+async function disableSite(domain) {
+  const ruleId = domainToRuleId(domain);
+
+  await chrome.declarativeNetRequest.updateSessionRules({
+    removeRuleIds: [ruleId],
+    addRules: [{
+      id: ruleId,
+      priority: 10,
+      action: { type: 'allowAllRequests' },
+      condition: {
+        requestDomains: [domain],
+        resourceTypes: ['main_frame', 'sub_frame']
+      }
+    }]
+  });
+
+  const { disabledSites = {} } = await chrome.storage.session.get('disabledSites');
+  disabledSites[domain] = true;
+  await chrome.storage.session.set({ disabledSites });
+
+  updateBadgesForDomain(domain, true);
+}
+
+async function enableSite(domain) {
+  const ruleId = domainToRuleId(domain);
+
+  await chrome.declarativeNetRequest.updateSessionRules({
+    removeRuleIds: [ruleId]
+  });
+
+  const { disabledSites = {} } = await chrome.storage.session.get('disabledSites');
+  delete disabledSites[domain];
+  await chrome.storage.session.set({ disabledSites });
+
+  updateBadgesForDomain(domain, false);
+}
+
+// --- Global pause/resume ---
+
+async function pauseGlobal() {
+  await chrome.declarativeNetRequest.updateEnabledRulesets({
+    disableRulesetIds: ['blocking_rules']
+  });
+
+  await chrome.storage.session.set({
+    globalPause: { active: true }
+  });
+
+  chrome.action.setBadgeText({ text: 'OFF' });
+  chrome.action.setBadgeBackgroundColor({ color: '#e74c3c' });
+}
+
+async function resumeGlobal() {
+  await chrome.declarativeNetRequest.updateEnabledRulesets({
+    enableRulesetIds: ['blocking_rules']
+  });
+
+  await chrome.storage.session.set({
+    globalPause: { active: false }
+  });
+
+  chrome.action.setBadgeText({ text: '' });
+  reapplyPerSiteBadges();
+}
+
+// --- Badge management ---
+
+async function updateBadgesForDomain(domain, disabled) {
+  const tabs = await chrome.tabs.query({});
+  for (const tab of tabs) {
+    if (!tab.url) continue;
+    try {
+      const tabDomain = new URL(tab.url).hostname;
+      if (domainMatches(tabDomain, domain)) {
+        chrome.action.setBadgeText({ text: disabled ? 'OFF' : '', tabId: tab.id });
+        if (disabled) {
+          chrome.action.setBadgeBackgroundColor({ color: '#e74c3c', tabId: tab.id });
+        }
+      }
+    } catch (e) {}
+  }
+}
+
+async function reapplyPerSiteBadges() {
+  const { disabledSites = {} } = await chrome.storage.session.get('disabledSites');
+  const domains = Object.keys(disabledSites);
+  if (domains.length === 0) return;
+
+  const tabs = await chrome.tabs.query({});
+  for (const tab of tabs) {
+    if (!tab.url) continue;
+    try {
+      const tabDomain = new URL(tab.url).hostname;
+      for (const domain of domains) {
+        if (domainMatches(tabDomain, domain)) {
+          chrome.action.setBadgeText({ text: 'OFF', tabId: tab.id });
+          chrome.action.setBadgeBackgroundColor({ color: '#e74c3c', tabId: tab.id });
+          break;
+        }
+      }
+    } catch (e) {}
+  }
+}
+
+// --- Tab navigation: update badges ---
+
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+  if (changeInfo.status !== 'complete' || !tab.url) return;
+
+  const { globalPause = {} } = await chrome.storage.session.get('globalPause');
+  if (globalPause.active) {
+    chrome.action.setBadgeText({ text: 'OFF', tabId: tabId });
+    chrome.action.setBadgeBackgroundColor({ color: '#e74c3c', tabId: tabId });
+    return;
+  }
+
+  const { disabledSites = {} } = await chrome.storage.session.get('disabledSites');
+  try {
+    const tabDomain = new URL(tab.url).hostname;
+    let match = false;
+    for (const domain of Object.keys(disabledSites)) {
+      if (domainMatches(tabDomain, domain)) {
+        match = true;
+        break;
+      }
+    }
+    chrome.action.setBadgeText({ text: match ? 'OFF' : '', tabId: tabId });
+    if (match) {
+      chrome.action.setBadgeBackgroundColor({ color: '#e74c3c', tabId: tabId });
+    }
+  } catch (e) {}
+});
+
+// --- Message handler (from popup) ---
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  const handler = async () => {
+    switch (msg.type) {
+      case 'disable-site':
+        await disableSite(msg.domain);
+        return { ok: true };
+      case 'enable-site':
+        await enableSite(msg.domain);
+        return { ok: true };
+      case 'pause-global':
+        await pauseGlobal();
+        return { ok: true };
+      case 'resume-global':
+        await resumeGlobal();
+        return { ok: true };
+      case 'get-state': {
+        const { disabledSites = {} } = await chrome.storage.session.get('disabledSites');
+        const { globalPause = { active: false } } = await chrome.storage.session.get('globalPause');
+        return { disabledSites, globalPause };
+      }
+      default:
+        return { error: 'unknown message type' };
+    }
+  };
+  handler().then(sendResponse);
+  return true; // keep channel open for async response
+});
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -530,13 +736,23 @@ def build_main_extension(ext_dir, dnr_rules, global_selectors, domain_selectors)
     with open(ext_dir / "cosmetic.js", "w") as f:
         f.write(content_script)
 
+    # Service worker
+    with open(ext_dir / "background.js", "w") as f:
+        f.write(generate_background_script())
+
     # Manifest
     manifest = {
         "manifest_version": 3,
         "name": "Unofficial 1Blocker for Chrome",
         "version": "1.0.0",
         "description": "Ad and tracker blocking rules translated from 1Blocker for Safari",
-        "permissions": ["declarativeNetRequest", "declarativeNetRequestFeedback"],
+        "permissions": [
+            "declarativeNetRequest", "declarativeNetRequestFeedback",
+            "storage", "activeTab", "tabs",
+        ],
+        "background": {
+            "service_worker": "background.js",
+        },
         "declarative_net_request": {
             "rule_resources": [{
                 "id": "blocking_rules",
@@ -586,6 +802,60 @@ def build_main_extension(ext_dir, dnr_rules, global_selectors, domain_selectors)
       font-size: 16px;
       margin: 0 0 12px 0;
     }
+    .site-controls {
+      background: #f5f5f5;
+      border-radius: 8px;
+      padding: 12px;
+      margin-bottom: 10px;
+    }
+    .site-domain {
+      font-weight: 600;
+      font-size: 13px;
+      margin-bottom: 8px;
+      word-break: break-all;
+    }
+    .toggle-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .toggle-label {
+      font-size: 13px;
+      color: #333;
+    }
+    .toggle-label.disabled { color: #e74c3c; }
+    .switch {
+      position: relative;
+      width: 40px;
+      height: 22px;
+      flex-shrink: 0;
+    }
+    .switch input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+    .slider {
+      position: absolute;
+      cursor: pointer;
+      inset: 0;
+      background: #ccc;
+      border-radius: 22px;
+      transition: background 0.2s;
+    }
+    .slider::before {
+      content: "";
+      position: absolute;
+      height: 16px;
+      width: 16px;
+      left: 3px;
+      bottom: 3px;
+      background: #fff;
+      border-radius: 50%;
+      transition: transform 0.2s;
+    }
+    .switch input:checked + .slider { background: #3b82f6; }
+    .switch input:checked + .slider::before { transform: translateX(18px); }
     .stats {
       background: #f5f5f5;
       border-radius: 8px;
@@ -598,15 +868,50 @@ def build_main_extension(ext_dir, dnr_rules, global_selectors, domain_selectors)
     }
     .stat-label { color: #666; }
     .stat-value { font-weight: 600; }
+    .divider {
+      border-top: 1px solid #ddd;
+      margin: 10px 0;
+    }
+    .pause-btn {
+      display: block;
+      width: 100%;
+      padding: 8px;
+      border: 1px solid #ddd;
+      border-radius: 6px;
+      background: #fff;
+      font-size: 13px;
+      color: #333;
+      cursor: pointer;
+      text-align: center;
+    }
+    .pause-btn:hover { background: #f5f5f5; }
+    .pause-btn.active {
+      background: #e74c3c;
+      color: #fff;
+      border-color: #e74c3c;
+    }
+    .pause-btn.active:hover { background: #c0392b; }
     .footer {
-      margin-top: 12px;
-      font-size: 12px;
-      color: #999;
+      margin-top: 10px;
+      font-size: 11px;
+      color: #bbb;
     }
   </style>
 </head>
 <body>
   <h1>1Blocker for Chrome</h1>
+
+  <div class="site-controls" id="site-controls" style="display:none;">
+    <div class="site-domain" id="site-domain"></div>
+    <div class="toggle-row">
+      <span class="toggle-label" id="toggle-label">Blocking enabled</span>
+      <label class="switch">
+        <input type="checkbox" id="site-toggle" checked>
+        <span class="slider"></span>
+      </label>
+    </div>
+  </div>
+
   <div class="stats">
     <div class="stat-row">
       <span class="stat-label">Network rules</span>
@@ -621,23 +926,125 @@ def build_main_extension(ext_dir, dnr_rules, global_selectors, domain_selectors)
       <span class="stat-value" id="blocked-count">...</span>
     </div>
   </div>
+
+  <div class="divider"></div>
+
+  <button id="global-pause-btn" class="pause-btn">Pause all sites</button>
+
   <div class="footer">Rules translated from 1Blocker for Safari</div>
   <script src="popup.js"></script>
 </body>
 </html>
 """)
     with open(ext_dir / "popup.js", "w") as f:
-        f.write(f"""document.getElementById('network-count').textContent = '{network_count:,}';
+        f.write(f"""'use strict';
+
+document.getElementById('network-count').textContent = '{network_count:,}';
 document.getElementById('cosmetic-count').textContent = '{cosmetic_count:,}';
+
+let currentDomain = null;
+let currentTabId = null;
+
+function updateToggleLabel(disabled) {{
+  const label = document.getElementById('toggle-label');
+  label.textContent = disabled ? 'Blocking disabled' : 'Blocking enabled';
+  if (disabled) {{
+    label.classList.add('disabled');
+  }} else {{
+    label.classList.remove('disabled');
+  }}
+}}
+
+function reloadTab() {{
+  if (currentTabId) {{
+    setTimeout(() => chrome.tabs.reload(currentTabId), 1500);
+  }}
+}}
+
+// --- Init ---
 
 chrome.tabs.query({{ active: true, currentWindow: true }}, (tabs) => {{
   if (!tabs[0]) return;
-  chrome.declarativeNetRequest.getMatchedRules({{ tabId: tabs[0].id }}, (result) => {{
+  const tab = tabs[0];
+  currentTabId = tab.id;
+
+  // Blocked count
+  chrome.declarativeNetRequest.getMatchedRules({{ tabId: tab.id }}, (result) => {{
     if (result && result.rulesMatchedInfo) {{
-      const el = document.getElementById('blocked-count');
-      if (el) el.textContent = result.rulesMatchedInfo.length.toLocaleString();
+      document.getElementById('blocked-count').textContent =
+        result.rulesMatchedInfo.length.toLocaleString();
     }}
   }});
+
+  // Get current domain
+  try {{
+    const url = new URL(tab.url);
+    currentDomain = url.hostname.toLowerCase();
+  }} catch (e) {{
+    return;
+  }}
+
+  if (!currentDomain ||
+      tab.url.startsWith('chrome://') ||
+      tab.url.startsWith('chrome-extension://')) {{
+    return;
+  }}
+
+  document.getElementById('site-domain').textContent = currentDomain;
+  document.getElementById('site-controls').style.display = 'block';
+
+  // Get state from service worker
+  chrome.runtime.sendMessage({{ type: 'get-state' }}, (state) => {{
+    if (!state) return;
+    const disabledSites = state.disabledSites || {{}};
+    const globalPause = state.globalPause || {{}};
+
+    // Global pause state
+    if (globalPause.active) {{
+      const btn = document.getElementById('global-pause-btn');
+      btn.textContent = 'Resume all sites';
+      btn.classList.add('active');
+    }}
+
+    // Per-site state
+    for (const domain of Object.keys(disabledSites)) {{
+      if (currentDomain === domain || currentDomain.endsWith('.' + domain)) {{
+        document.getElementById('site-toggle').checked = false;
+        updateToggleLabel(true);
+        break;
+      }}
+    }}
+  }});
+}});
+
+// --- Toggle handler ---
+
+document.getElementById('site-toggle').addEventListener('change', (e) => {{
+  const enabled = e.target.checked;
+  if (enabled) {{
+    chrome.runtime.sendMessage({{ type: 'enable-site', domain: currentDomain }});
+    updateToggleLabel(false);
+  }} else {{
+    chrome.runtime.sendMessage({{ type: 'disable-site', domain: currentDomain }});
+    updateToggleLabel(true);
+  }}
+  reloadTab();
+}});
+
+// --- Global pause handler ---
+
+document.getElementById('global-pause-btn').addEventListener('click', () => {{
+  const btn = document.getElementById('global-pause-btn');
+  if (btn.classList.contains('active')) {{
+    chrome.runtime.sendMessage({{ type: 'resume-global' }});
+    btn.textContent = 'Pause all sites';
+    btn.classList.remove('active');
+  }} else {{
+    chrome.runtime.sendMessage({{ type: 'pause-global' }});
+    btn.textContent = 'Resume all sites';
+    btn.classList.add('active');
+  }}
+  reloadTab();
 }});
 """)
 
